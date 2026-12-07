@@ -16,6 +16,11 @@
 // connection requests
 #define BACKLOG 10
 
+struct clientarr {
+  char name[256];
+  bool named;
+};
+
 // get client address
 void *get_client_address(struct sockaddr *sa) {
   if (sa->sa_family == AF_INET)
@@ -25,15 +30,18 @@ void *get_client_address(struct sockaddr *sa) {
 }
 
 // delete a client fd
-void del_from_pfds(struct pollfd **pfds, int *i, int *fdcount) {
+void del_from_pfds(struct pollfd **pfds, struct clientarr **client_array,
+                   int *i, int *fdcount) {
   // bring the last fd to this position
   (*pfds)[*i] = (*pfds)[(*fdcount - 1)];
+  (*client_array)[*i] = (*client_array)[*fdcount - 1];
   (*fdcount)--;
   (*i)--; // i now holds a different client, so we need to process i again
 }
 
 // add a new fd
-bool add_fd(int *fdcount, int *fdsize, int *newfd, struct pollfd **pfds) {
+bool add_fd(int *fdcount, int *fdsize, int *newfd, struct pollfd **pfds,
+            struct clientarr **client_array) {
   if (*fdcount == *fdsize) {
 
     int newsize = *fdsize * 2;
@@ -42,10 +50,20 @@ bool add_fd(int *fdcount, int *fdsize, int *newfd, struct pollfd **pfds) {
       perror("pollfd size increase issue");
       return 0;
     }
-    *fdsize = newsize; // double the size
     *pfds = temp;
+    void *ctemp = realloc(*client_array, sizeof(**client_array) * newsize);
+    if (!ctemp) {
+      perror("pollfd size increase issue");
+      return 0;
+    }
+
+    *client_array = ctemp;
+
+    *fdsize = newsize; // double the size
   }
   // insert at end
+  (*client_array)[*fdcount].named = false;
+  (*client_array)[*fdcount].name[0] = '\0';
   (*pfds)[*fdcount].fd = *newfd; // take input
   (*pfds)[*fdcount].events = POLLIN;
   (*pfds)[*fdcount].revents = 0;
@@ -56,7 +74,7 @@ bool add_fd(int *fdcount, int *fdsize, int *newfd, struct pollfd **pfds) {
 
 // new client for connection
 void handle_new_client(int sockfd, int *fdcount, struct pollfd **pfds,
-                       int *fdsize) {
+                       struct clientarr **client_array, int *fdsize) {
   struct sockaddr_storage client_addr;
   socklen_t client_addr_len;
   char buff[INET6_ADDRSTRLEN];
@@ -70,7 +88,7 @@ void handle_new_client(int sockfd, int *fdcount, struct pollfd **pfds,
     perror("New connection failed");
   } else {
 
-    if (!add_fd(fdcount, fdsize, &clientfd, pfds)) {
+    if (!add_fd(fdcount, fdsize, &clientfd, pfds, client_array)) {
       close(clientfd);
       return;
     }
@@ -96,45 +114,62 @@ int sendall(int fd, const char *buf, int len) {
 
 // handle client data and hangup
 void handle_client_data(int sockfd, int *fdcount, struct pollfd **pfds,
-                        int *i) {
+                        struct clientarr **client_array, int *i) {
   char buff[256];
   int clientfd = (*pfds)[*i].fd;
   int bytes = recv(clientfd, buff, sizeof(buff) - 1, 0);
 
   if (bytes <= 0) {
     if (bytes == 0) {
-      printf("client disconnected\n");
+      printf("%s disconnected\n", (*client_array)[*i].name);
     } else {
       perror("recv");
     }
-    del_from_pfds(pfds, i, fdcount);
+    del_from_pfds(pfds, client_array, i, fdcount);
     close(clientfd);
   } else {
     // we got data
     // read from buff
+
+    if (!(*client_array)[*i].named) {
+      // this is name of the client
+      memcpy((*client_array)[*i].name, buff, bytes - 1); // dont copy \n
+      (*client_array)[*i].name[bytes - 1] = '\0';
+      (*client_array)[*i].named = true;
+      return;
+    }
+
     buff[bytes] = '\0'; // null terminate the string
-    printf("Client Send : %s\n", buff);
+    printf("%s Sent : %s\n", (*client_array)[*i].name, buff);
+    char msg[600];
+    snprintf(msg, sizeof(msg), "%s: ", (*client_array)[*i].name); // name + ": "
+    size_t used = strlen(msg);
+    memcpy(msg + used, buff, bytes); // append the message bytes
+    int len = used + bytes;
 
     // send to every other client
     for (int j = 0; j < *fdcount; j++) {
+      if (!(*client_array)[j].named)
+        continue;
       int dest = (*pfds)[j].fd;
       if (dest == sockfd || dest == clientfd)
         continue;
-      if (sendall(dest, buff, bytes) == -1)
+      if (sendall(dest, msg, len) == -1)
         perror("send");
     }
   }
 }
 
-void check_events(int sockfd, int *fdcount, int *fdsize, struct pollfd **pfds) {
+void check_events(int sockfd, int *fdcount, int *fdsize, struct pollfd **pfds,
+                  struct clientarr **client_array) {
 
   for (int i = 0; i < *fdcount; i++) {
 
     if ((*pfds)[i].revents & (POLLIN | POLLHUP)) {
       if ((*pfds)[i].fd == sockfd) {
-        handle_new_client(sockfd, fdcount, pfds, fdsize);
+        handle_new_client(sockfd, fdcount, pfds, client_array, fdsize);
       } else {
-        handle_client_data(sockfd, fdcount, pfds, &i);
+        handle_client_data(sockfd, fdcount, pfds, client_array, &i);
       }
     }
   }
@@ -198,6 +233,7 @@ int main() {
 
   int fdsize = 5;
   int fdcount = 1;
+  struct clientarr *client_array = calloc(fdsize, sizeof(*client_array));
   struct pollfd *pollfds = malloc(sizeof(*pollfds) * fdsize);
   pollfds[0].fd = sockfd;
   pollfds[0].events = POLLIN;
@@ -209,7 +245,7 @@ int main() {
 
   // check for clients
   while (1) {
-    int num_events = poll(pollfds, fdcount, 10000); // wait for 10 seconds
+    int num_events = poll(pollfds, fdcount, -1); // wait for 10 seconds
     if (num_events == -1) {
       perror("poll");
       continue;
@@ -218,7 +254,7 @@ int main() {
       printf("Timeout\n");
     }
 
-    check_events(sockfd, &fdcount, &fdsize, &pollfds);
+    check_events(sockfd, &fdcount, &fdsize, &pollfds, &client_array);
   }
   free(pollfds);
 }

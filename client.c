@@ -1,9 +1,12 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -12,6 +15,43 @@
 
 #define PORT "9000"
 
+bool check_event(struct pollfd *pfds, int count, int sockfd) {
+  for (int i = 0; i < 2; i++) {
+    if ((pfds)[i].revents & POLLIN | (pfds)[i].revents & POLLHUP) {
+      if ((pfds)[i].fd == 0) {
+        // stdin
+        // read from stdin
+        char buff[100];
+        if (fgets(buff, sizeof(buff), stdin) == NULL)
+          return 0;
+        // we wrote this message in our terminal
+        // send
+        int s;
+        if ((s = send(sockfd, buff, strlen(buff), 0)) == -1) {
+          perror("send");
+          continue;
+        }
+        // else the message got sent
+      } else if ((pfds)[i].fd == sockfd) {
+        // we got a new message
+        char buff[100];
+        int r = recv(sockfd, buff, sizeof(buff) - 1, 0);
+        if (r == 0) {
+          printf("connection closed\n");
+          return 0;
+        }
+        if (r == -1) {
+          perror("recv");
+          return 0;
+        }
+        buff[r] = '\0';
+        printf("Recieved : %s", buff);
+      }
+    }
+  }
+  return 1;
+}
+
 int main(int argc, char *argv[]) {
   struct addrinfo hints, *res, *p;
 
@@ -19,10 +59,9 @@ int main(int argc, char *argv[]) {
 
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
-  hints.ai_flags = AI_PASSIVE;
 
   // check if input is valid
-  if (argc != 2) {
+  if (argc != 3) {
     fprintf(stderr, "Need a hostname \n");
     return 1;
   }
@@ -52,17 +91,33 @@ int main(int argc, char *argv[]) {
     break; // connection successful
   }
 
-  // recieve message
-  char x[10];
-  int rn = recv(sockfd, &x, sizeof(x), 0);
-  if (rn > 0) {
-    x[rn] = '\0';
-    printf("%s\n", x);
+  if (p == NULL) {
+    fprintf(stderr, "ran out of nodes\n");
+    exit(1);
   }
 
-  // send message
-  char y[] = "Yash\n";
-  send(sockfd, y, strlen(y), 0);
   freeaddrinfo(res);
+  struct pollfd pfds[2];
+  pfds[0].fd = 0; // stdin
+  pfds[0].events = POLLIN;
+
+  pfds[1].fd = sockfd;
+  pfds[1].events = POLLIN;
+  // send message
+  char buf[100];
+  snprintf(buf, sizeof(buf), "%s\n", argv[2]);
+  send(sockfd, buf, strlen(buf), 0);
+
+  while (1) {
+    int pollnum;
+    if ((pollnum = poll(pfds, 2, 5000)) == -1) {
+      perror("poll");
+      break;
+    }
+    if (!check_event(pfds, 2, sockfd))
+      break;
+  }
+
+  close(sockfd);
   return 0;
 }
