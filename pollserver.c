@@ -64,7 +64,7 @@ bool add_fd(int *fdcount, int *fdsize, int *newfd, struct pollfd **pfds,
   // insert at end
   (*client_array)[*fdcount].named = false;
   (*client_array)[*fdcount].name[0] = '\0';
-  (*pfds)[*fdcount].fd = *newfd; // take input
+  (*pfds)[*fdcount].fd = *newfd;
   (*pfds)[*fdcount].events = POLLIN;
   (*pfds)[*fdcount].revents = 0;
 
@@ -132,7 +132,6 @@ void handle_client_data(int sockfd, int *fdcount, struct pollfd **pfds,
     // read from buff
 
     if (!(*client_array)[*i].named) {
-      // this is name of the client
       memcpy((*client_array)[*i].name, buff, bytes - 1); // dont copy \n
       (*client_array)[*i].name[bytes - 1] = '\0';
       (*client_array)[*i].named = true;
@@ -238,14 +237,12 @@ int main() {
   pollfds[0].fd = sockfd;
   pollfds[0].events = POLLIN;
 
-  // store 10 client address at max, ipv4 or ipv6 does not matter, its big
-  // enough to accommodate both
   char client_addr_stored[INET6_ADDRSTRLEN];
   printf("poll server waiting for connections...\n");
 
   // check for clients
   while (1) {
-    int num_events = poll(pollfds, fdcount, -1); // wait for 10 seconds
+    int num_events = poll(pollfds, fdcount, -1); // wait forever
     if (num_events == -1) {
       perror("poll");
       continue;
