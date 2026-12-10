@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#define PASSWORD "admin" // password a client must provide to become an admin
 #define PORT "9000"
 // waiting line size before kernel steps in and starts ignoring new
 // connection requests
@@ -19,15 +20,11 @@
 struct clientarr {
   char name[256];
   bool named;
+  bool admin;
+  char inbuf[256];
+  int inlen; // must start at 0
+  int state; // must start at 0
 };
-
-// get client address
-void *get_client_address(struct sockaddr *sa) {
-  if (sa->sa_family == AF_INET)
-    return &(((struct sockaddr_in *)sa)->sin_addr);
-
-  return &(((struct sockaddr_in6 *)sa)->sin6_addr);
-}
 
 // delete a client fd
 void del_from_pfds(struct pollfd **pfds, struct clientarr **client_array,
@@ -39,11 +36,31 @@ void del_from_pfds(struct pollfd **pfds, struct clientarr **client_array,
   (*i)--; // i now holds a different client, so we need to process i again
 }
 
+// kick a client out
+void kick(int caller_fd, int target_fd, struct clientarr **clientarray,
+          struct pollfd **pfds, int *fdcount) {
+  if (!(*clientarray)[caller_fd].admin) {
+    printf("Only Admins can kick other members\n");
+    return;
+  }
+  char got_kicked[256];
+  strncpy(got_kicked, (*clientarray)[target_fd].name, sizeof(got_kicked) - 1);
+  got_kicked[sizeof(got_kicked) - 1] = '\0';
+  del_from_pfds(pfds, clientarray, &target_fd, fdcount);
+  printf("****%s got kicked out****\n", got_kicked);
+}
+// get client address
+void *get_client_address(struct sockaddr *sa) {
+  if (sa->sa_family == AF_INET)
+    return &(((struct sockaddr_in *)sa)->sin_addr);
+
+  return &(((struct sockaddr_in6 *)sa)->sin6_addr);
+}
+
 // add a new fd
 bool add_fd(int *fdcount, int *fdsize, int *newfd, struct pollfd **pfds,
             struct clientarr **client_array) {
   if (*fdcount == *fdsize) {
-
     int newsize = *fdsize * 2;
     void *temp = realloc(*pfds, sizeof(**pfds) * newsize);
     if (!temp) {
@@ -111,52 +128,90 @@ int sendall(int fd, const char *buf, int len) {
   }
   return 0;
 }
-
-// handle client data and hangup
 void handle_client_data(int sockfd, int *fdcount, struct pollfd **pfds,
                         struct clientarr **client_array, int *i) {
-  char buff[256];
   int clientfd = (*pfds)[*i].fd;
-  int bytes = recv(clientfd, buff, sizeof(buff) - 1, 0);
+  struct clientarr *c = &(*client_array)[*i];
 
-  if (bytes <= 0) {
-    if (bytes == 0) {
-      printf("%s disconnected\n", (*client_array)[*i].name);
-    } else {
-      perror("recv");
-    }
+  // intlen = valid bytes in inbuf
+  //  free bytes left in inbuf; the -1 keeps room for a '\0'
+  int space = sizeof(c->inbuf) - 1 - c->inlen;
+  if (space <= 0) {
+    printf("%s sent too much without newline\n", c->name);
+    // remove client from pfds and client_array
     del_from_pfds(pfds, client_array, i, fdcount);
     close(clientfd);
-  } else {
-    // we got data
-    // read from buff
-
-    if (!(*client_array)[*i].named) {
-      memcpy((*client_array)[*i].name, buff, bytes - 1); // dont copy \n
-      (*client_array)[*i].name[bytes - 1] = '\0';
-      (*client_array)[*i].named = true;
-      return;
-    }
-
-    buff[bytes] = '\0'; // null terminate the string
-    printf("%s Sent : %s\n", (*client_array)[*i].name, buff);
-    char msg[600];
-    snprintf(msg, sizeof(msg), "%s: ", (*client_array)[*i].name); // name + ": "
-    size_t used = strlen(msg);
-    memcpy(msg + used, buff, bytes); // append the message bytes
-    int len = used + bytes;
-
-    // send to every other client
-    for (int j = 0; j < *fdcount; j++) {
-      if (!(*client_array)[j].named)
-        continue;
-      int dest = (*pfds)[j].fd;
-      if (dest == sockfd || dest == clientfd)
-        continue;
-      if (sendall(dest, msg, len) == -1)
-        perror("send");
-    }
+    return;
   }
+
+  // exactly ONE recv per poll event
+  // append new bytes AFTER the leftover bytes, never more than `space`
+  int bytes = recv(clientfd, c->inbuf + c->inlen, space, 0);
+  if (bytes <= 0) {
+    if (bytes == 0)
+      printf("%s disconnected\n", c->name);
+    else
+      perror("recv");
+
+    del_from_pfds(pfds, client_array, i, fdcount);
+    close(clientfd);
+    return;
+  }
+  c->inlen += bytes; // inbuf now holds `inlen` valid bytes
+
+  // process every complete line currently in the buffer
+  char *nl; // will point at the '\n' character
+  // memchr searches only the first inlen bytes (the valid ones) for '\n'
+  // loop continues as long as at least one complete line exists
+  while ((nl = memchr(c->inbuf, '\n', c->inlen)) != NULL) {
+    int linelen = nl - c->inbuf; // number of chars before the '\n'
+    c->inbuf[linelen] =
+        '\0'; // overwrite '\n' with '\0' so the line is a C string
+    if (linelen > 0 &&
+        c->inbuf[linelen - 1] ==
+            '\r') // if user is on windows or uses protocol like http,telnet,the
+                  // line is ended with \r\n instead of \n
+      c->inbuf[linelen - 1] =
+          '\0'; // strip '\r' if client sent "\r\n" (telnet, Windows)
+
+    if (c->state == 0) { // state 0: this line is the client's name
+      // copy at most sizeof(name)-1 chars so we can't overflow name
+      strncpy(c->name, c->inbuf, sizeof(c->name) - 1);
+      c->name[sizeof(c->name) - 1] =
+          '\0';        // strncpy may not terminate, so force it
+      c->named = true; // client can now receive broadcasts
+      c->state = 1;    // next line will be the admin line
+    } else if (c->state ==
+               1) { // state 1: this line is the admin password (or empty)
+      if (strcmp(c->inbuf, PASSWORD) == 0) // exact match with the password
+        c->admin = true;                   // grant admin
+      c->state = 2;                        // done with setup, now chatting
+    } else { // state 2: normal chat message, broadcast it
+      printf("%s Sent : %s\n", c->name, c->inbuf); // log on the server
+      char msg[600];                               // outgoing message buffer
+      // build "name: message\n" (snprintf won't overflow msg)
+      snprintf(msg, sizeof(msg), "%s: %s\n", c->name, c->inbuf);
+      int len = strlen(msg); // number of bytes to send
+
+      // send to everyone else
+      for (int j = 0; j < *fdcount; j++) {
+        if (!(*client_array)[j].named)
+          continue;
+        int dest = (*pfds)[j].fd;
+        if (dest == sockfd || dest == clientfd)
+          continue;
+        if (sendall(dest, msg, len) == -1)
+          perror("send");
+      }
+    }
+
+    // remove the consumed line (text + '\n') from the front of the buffer
+    int consumed = linelen + 1; // +1 for the '\n'
+    // shift the remaining bytes (start of next line, if any) to the front
+    memmove(c->inbuf, c->inbuf + consumed, c->inlen - consumed);
+    c->inlen -= consumed; // buffer now holds fewer valid bytes
+  } // loop again: the buffer might hold another complete line
+  // if no '\n' is left, we just return and wait for the next poll event
 }
 
 void check_events(int sockfd, int *fdcount, int *fdsize, struct pollfd **pfds,
