@@ -61,8 +61,10 @@ int main(int argc, char *argv[]) {
   hints.ai_socktype = SOCK_STREAM;
 
   // check if input is valid
-  if (argc != 3) {
-    fprintf(stderr, "Need a hostname \n");
+  if (argc < 3 || argc > 4) {
+    fprintf(
+        stderr,
+        "Provide a hostname,client name, and possibly password for admin \n");
     return 1;
   }
 
@@ -104,9 +106,23 @@ int main(int argc, char *argv[]) {
   pfds[1].fd = sockfd;
   pfds[1].events = POLLIN;
   // send message
-  char buf[100];
-  snprintf(buf, sizeof(buf), "%s\n", argv[2]);
-  send(sockfd, buf, strlen(buf), 0);
+  char name_buf[100];
+  // guard against name length
+  if (strlen(argv[2]) > 98) {
+    fprintf(stderr, "Name is too long\n");
+    return 1;
+  }
+  snprintf(name_buf, sizeof(name_buf), "%s\n", argv[2]);
+  send(sockfd, name_buf, strlen(name_buf), 0);
+
+  // send extra info, like admin
+  char extra[100];
+  if (strlen(argv[3]) > 98) {
+    fprintf(stderr, "Info is too long\n");
+    return 1;
+  }
+  snprintf(extra, sizeof(extra), "%s\n", argv[3]);
+  send(sockfd, extra, strlen(extra), 0);
 
   while (1) {
     int pollnum;
