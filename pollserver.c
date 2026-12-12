@@ -17,6 +17,15 @@
 // connection requests
 #define BACKLOG 10
 
+char **banned; // store names of banned clients
+char **muted;  // store names of muted clients
+
+int banned_count = 0;
+int banned_capacity = 10;
+
+int muted_count = 0;
+int muted_capacity = 10;
+
 struct clientarr {
   char name[256];
   bool named;
@@ -25,7 +34,13 @@ struct clientarr {
   int inlen; // must start at 0
   int state; // must start at 0
 };
+// get client address
+void *get_client_address(struct sockaddr *sa) {
+  if (sa->sa_family == AF_INET)
+    return &(((struct sockaddr_in *)sa)->sin_addr);
 
+  return &(((struct sockaddr_in6 *)sa)->sin6_addr);
+}
 // delete a client fd
 void del_from_pfds(struct pollfd **pfds, struct clientarr **client_array,
                    int *i, int *fdcount) {
@@ -34,6 +49,123 @@ void del_from_pfds(struct pollfd **pfds, struct clientarr **client_array,
   (*client_array)[*i] = (*client_array)[*fdcount - 1];
   (*fdcount)--;
   (*i)--; // i now holds a different client, so we need to process i again
+}
+
+void mute(int caller_fd, int target_fd, struct clientarr **clientarray,
+          struct pollfd **pfds, int *fdcount, char *target_name) {
+
+  if (!(*clientarray)[caller_fd].admin) {
+    printf("Only admins can mute\n");
+    return;
+  }
+
+  // if already banned
+  for (int i = 0; i < muted_count; i++) {
+    if (strcmp(muted[i], target_name) == 0) {
+      printf("%s is already muted\n", target_name);
+      return;
+    }
+  }
+  char *t_name = strdup(target_name);
+  if (!t_name) {
+    perror("strdup");
+    return;
+  }
+
+  // not already muted
+  if (muted_count >= muted_capacity) {
+    int new_capacity = 2 * muted_capacity;
+    char **temp = realloc(muted, new_capacity * sizeof(*temp));
+    if (!temp) {
+      perror("Could not realloc muted list\n");
+      return;
+    }
+    muted = temp;
+    for (int i = muted_count; i < new_capacity; i++) {
+      muted[i] = NULL;
+    }
+    muted[muted_count] = t_name;
+    muted_capacity = new_capacity;
+  }
+
+  else {
+    muted[muted_count] = target_name;
+  }
+
+  muted_count++;
+  printf("****%s was muted****\n", target_name);
+}
+
+void ban(int caller_fd, int target_fd, struct clientarr **clientarray,
+         struct pollfd **pfds, int *fdcount) {
+  if (!(*clientarray)[caller_fd].admin) {
+    printf("Only admin can ban\n");
+    return;
+  }
+
+  char *target_name = (*clientarray)[target_fd].name;
+
+  // check if already in banned
+  for (int i = 0; i < banned_capacity; i++) {
+    {
+      if (banned[i] == NULL)
+        continue;
+      if (strcmp(banned[i], target_name) == 0) {
+        printf("Already Banned");
+        return;
+      }
+    }
+  }
+
+  // banned is full
+  if (banned_count >= banned_capacity) {
+    int new_capacity = 2 * banned_capacity;
+    char **temp = realloc(banned, new_capacity * sizeof(*temp));
+    if (!temp) {
+      perror("Could not reallocate banned list\n");
+      return;
+    }
+    for (int i = banned_capacity; i < new_capacity; i++) {
+      temp[i] = NULL;
+    }
+    banned_capacity = new_capacity;
+    banned = temp; // now twice as big
+  }
+
+  char *copy = strdup(target_name);
+  if (!copy) {
+    perror("strdup");
+    return;
+  }
+  banned[banned_count] = copy;
+  banned_count++;
+  printf("****%s**** got banned\n", target_name);
+  del_from_pfds(pfds, clientarray, &target_fd, fdcount);
+}
+
+void unban(int caller_fd, int target_fd, struct clientarr **clientarray,
+           struct pollfd **pfds, int *fdcount, char *target_name) {
+  if (!(*clientarray)[caller_fd].admin) {
+    printf("Only admin can unban\n");
+    return;
+  }
+  // check in banned list
+  for (int i = 0; i < banned_count; i++) {
+    if (banned[i] == NULL)
+      continue;
+    if (strcmp(banned[i], target_name) == 0) {
+      printf("****%s was unbanned\n", banned[i]);
+      free(banned[i]);
+      if (i != banned_count - 1) {
+        banned[i] = banned[banned_count - 1];
+      }
+      banned[banned_count - 1] = NULL;
+      banned_count--;
+      return;
+    }
+  }
+
+  printf("%s is not banned\n", target_name);
 }
 
 // kick a client out
@@ -48,13 +180,6 @@ void kick(int caller_fd, int target_fd, struct clientarr **clientarray,
   got_kicked[sizeof(got_kicked) - 1] = '\0';
   del_from_pfds(pfds, clientarray, &target_fd, fdcount);
   printf("****%s got kicked out****\n", got_kicked);
-}
-// get client address
-void *get_client_address(struct sockaddr *sa) {
-  if (sa->sa_family == AF_INET)
-    return &(((struct sockaddr_in *)sa)->sin_addr);
-
-  return &(((struct sockaddr_in6 *)sa)->sin6_addr);
 }
 
 // add a new fd
@@ -169,8 +294,8 @@ void handle_client_data(int sockfd, int *fdcount, struct pollfd **pfds,
         '\0'; // overwrite '\n' with '\0' so the line is a C string
     if (linelen > 0 &&
         c->inbuf[linelen - 1] ==
-            '\r') // if user is on windows or uses protocol like http,telnet,the
-                  // line is ended with \r\n instead of \n
+            '\r') // if user is on windows or uses protocol like
+                  // http,telnet,the line is ended with \r\n instead of \n
       c->inbuf[linelen - 1] =
           '\0'; // strip '\r' if client sent "\r\n" (telnet, Windows)
 
@@ -232,6 +357,14 @@ void check_events(int sockfd, int *fdcount, int *fdsize, struct pollfd **pfds,
 int main() {
   // create hints and build up linked list of available addresses for server
   // to use
+  banned =
+      malloc(10 * sizeof(*banned)); // initially can hold 9 banned client names
+
+  muted = malloc(10 * sizeof(*muted));
+
+  for (int i = 0; i < 10; i++) {
+    banned[i] = NULL;
+  }
   struct addrinfo hints, *res, *p;
 
   memset(&hints, 0, sizeof(hints));
