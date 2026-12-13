@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <asm-generic/socket.h>
+#include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -51,135 +52,231 @@ void del_from_pfds(struct pollfd **pfds, struct clientarr **client_array,
   (*i)--; // i now holds a different client, so we need to process i again
 }
 
-void mute(int caller_fd, int target_fd, struct clientarr **clientarray,
-          struct pollfd **pfds, int *fdcount, char *target_name) {
-
-  if (!(*clientarray)[caller_fd].admin) {
-    printf("Only admins can mute\n");
-    return;
+// find a client's slot by name; returns -1 if not found
+int find_client(struct clientarr **client_array, int fdcount,
+                const char *name) {
+  for (int j = 0; j < fdcount; j++) {
+    if ((*client_array)[j].named && strcmp((*client_array)[j].name, name) == 0)
+      return j;
   }
-
-  // if already banned
-  for (int i = 0; i < muted_count; i++) {
-    if (strcmp(muted[i], target_name) == 0) {
-      printf("%s is already muted\n", target_name);
-      return;
-    }
-  }
-  char *t_name = strdup(target_name);
-  if (!t_name) {
-    perror("strdup");
-    return;
-  }
-
-  // not already muted
-  if (muted_count >= muted_capacity) {
-    int new_capacity = 2 * muted_capacity;
-    char **temp = realloc(muted, new_capacity * sizeof(*temp));
-    if (!temp) {
-      perror("Could not realloc muted list\n");
-      return;
-    }
-    muted = temp;
-    for (int i = muted_count; i < new_capacity; i++) {
-      muted[i] = NULL;
-    }
-    muted[muted_count] = t_name;
-    muted_capacity = new_capacity;
-  }
-
-  else {
-    muted[muted_count] = target_name;
-  }
-
-  muted_count++;
-  printf("****%s was muted****\n", target_name);
+  return -1;
 }
 
-void ban(int caller_fd, int target_fd, struct clientarr **clientarray,
-         struct pollfd **pfds, int *fdcount) {
-  if (!(*clientarray)[caller_fd].admin) {
-    printf("Only admin can ban\n");
-    return;
+// all commands below are admin-only; prints a message and returns 0 otherwise
+int require_admin(struct clientarr **client_array, int caller_idx,
+                  const char *what) {
+  if (!(*client_array)[caller_idx].admin) {
+    printf("Only admins can %s\n", what);
+    return 0;
   }
+  return 1;
+}
 
-  char *target_name = (*clientarray)[target_fd].name;
+// remove the client in slot idx from pollfds/client_array and close its socket
+void remove_client(struct pollfd **pfds, struct clientarr **client_array,
+                   int *fdcount, int idx) {
+  int fd = (*pfds)[idx].fd;
+  del_from_pfds(pfds, client_array, &idx, fdcount);
+  close(fd);
+}
 
-  // check if already in banned
-  for (int i = 0; i < banned_capacity; i++) {
-    {
-      if (banned[i] == NULL)
-        continue;
-      if (strcmp(banned[i], target_name) == 0) {
-        printf("Already Banned");
-        return;
-      }
-    }
+// banned/muted
+int list_contains(char **list, int count, const char *name) {
+  for (int i = 0; i < count; i++) {
+    if (list[i] != NULL && strcmp(list[i], name) == 0)
+      return 1;
   }
+  return 0;
+}
 
-  // banned is full
-  if (banned_count >= banned_capacity) {
-    int new_capacity = 2 * banned_capacity;
-    char **temp = realloc(banned, new_capacity * sizeof(*temp));
+int list_add(char ***list, int *count, int *capacity, const char *name) {
+  if (*count >= *capacity) {
+    int new_capacity = *capacity * 2;
+    char **temp = realloc(*list, new_capacity * sizeof(**list));
     if (!temp) {
-      perror("Could not reallocate banned list\n");
-      return;
+      perror("realloc");
+      return -1;
     }
-    for (int i = banned_capacity; i < new_capacity; i++) {
+    for (int i = *capacity; i < new_capacity; i++)
       temp[i] = NULL;
-    }
-    banned_capacity = new_capacity;
-    banned = temp; // now twice as big
+    *list = temp;
+    *capacity = new_capacity;
   }
 
-  char *copy = strdup(target_name);
+  char *copy = strdup(name);
   if (!copy) {
     perror("strdup");
-    return;
+    return -1;
   }
-  banned[banned_count] = copy;
-  banned_count++;
-  printf("****%s**** got banned\n", target_name);
-  del_from_pfds(pfds, clientarray, &target_fd, fdcount);
+  (*list)[*count] = copy;
+  (*count)++;
+  return 0;
 }
 
-void unban(int caller_fd, int target_fd, struct clientarr **clientarray,
-           struct pollfd **pfds, int *fdcount, char *target_name) {
-  if (!(*clientarray)[caller_fd].admin) {
-    printf("Only admin can unban\n");
-    return;
-  }
-  // check in banned list
-  for (int i = 0; i < banned_count; i++) {
-    if (banned[i] == NULL)
-      continue;
-    if (strcmp(banned[i], target_name) == 0) {
-      printf("****%s was unbanned\n", banned[i]);
-      free(banned[i]);
-      if (i != banned_count - 1) {
-        banned[i] = banned[banned_count - 1];
-      }
-      banned[banned_count - 1] = NULL;
-      banned_count--;
-      return;
+int list_remove(char **list, int *count, const char *name) {
+  for (int i = 0; i < *count; i++) {
+    if (list[i] != NULL && strcmp(list[i], name) == 0) {
+      free(list[i]);
+      list[i] = list[*count - 1];
+      list[*count - 1] = NULL;
+      (*count)--;
+      return 1;
     }
   }
-
-  printf("%s is not banned\n", target_name);
+  return 0;
 }
 
-// kick a client out
-void kick(int caller_fd, int target_fd, struct clientarr **clientarray,
-          struct pollfd **pfds, int *fdcount) {
-  if (!(*clientarray)[caller_fd].admin) {
-    printf("Only Admins can kick other members\n");
-    return;
+// mute: stop the target's messages from being broadcast (stays connected)
+int mute(struct clientarr **client_array, int caller_idx, int target_idx) {
+  if (!require_admin(client_array, caller_idx, "mute"))
+    return -1;
+  if (target_idx < 0 || !(*client_array)[target_idx].named) {
+    printf("No such user\n");
+    return -1;
   }
-  char got_kicked[256];
-  strncpy(got_kicked, (*clientarray)[target_fd].name, sizeof(got_kicked) - 1);
-  got_kicked[sizeof(got_kicked) - 1] = '\0';
-  del_from_pfds(pfds, clientarray, &target_fd, fdcount);
-  printf("****%s got kicked out****\n", got_kicked);
+
+  const char *name = (*client_array)[target_idx].name;
+  if (list_contains(muted, muted_count, name)) {
+    printf("%s is already muted\n", name);
+    return -1;
+  }
+  if (list_add(&muted, &muted_count, &muted_capacity, name) != 0)
+    return -1;
+
+  printf("%s was muted\n", name);
+  return 0;
+}
+
+// unmute: lift a mute (target does not need to be connected)
+int unmute(struct clientarr **client_array, int caller_idx,
+           const char *target_name) {
+  if (!require_admin(client_array, caller_idx, "unmute"))
+    return -1;
+  if (!list_remove(muted, &muted_count, target_name)) {
+    printf("%s is not muted\n", target_name);
+    return -1;
+  }
+  printf("%s was unmuted\n", target_name);
+  return 0;
+}
+
+// ban: disconnect the target and stop the name from rejoining
+int ban(struct pollfd **pfds, struct clientarr **client_array, int *fdcount,
+        int caller_idx, int target_idx) {
+  if (!require_admin(client_array, caller_idx, "ban"))
+    return -1;
+  if (target_idx < 0 || !(*client_array)[target_idx].named) {
+    printf("No such user\n");
+    return -1;
+  }
+  if (target_idx == caller_idx) {
+    printf("You cannot ban yourself\n");
+    return -1;
+  }
+
+  char name[sizeof((*client_array)[0].name)];
+  snprintf(name, sizeof(name), "%s", (*client_array)[target_idx].name);
+
+  if (list_contains(banned, banned_count, name)) {
+    printf("%s is already banned\n", name);
+    return -1;
+  }
+  if (list_add(&banned, &banned_count, &banned_capacity, name) != 0)
+    return -1;
+
+  remove_client(pfds, client_array, fdcount, target_idx);
+  printf("%s got banned\n", name);
+  return 0;
+}
+
+// unban: lift a ban (target does not need to be connected)
+int unban(struct clientarr **client_array, int caller_idx,
+          const char *target_name) {
+  if (!require_admin(client_array, caller_idx, "unban"))
+    return -1;
+  if (!list_remove(banned, &banned_count, target_name)) {
+    printf("%s is not banned\n", target_name);
+    return -1;
+  }
+  printf("%s was unbanned\n", target_name);
+  return 0;
+}
+
+// kick: disconnect the target
+int kick(struct pollfd **pfds, struct clientarr **client_array, int *fdcount,
+         int caller_idx, int target_idx) {
+  if (!require_admin(client_array, caller_idx, "kick"))
+    return -1;
+  if (target_idx < 0 || !(*client_array)[target_idx].named) {
+    printf("No such user\n");
+    return -1;
+  }
+  if (target_idx == caller_idx) {
+    printf("You cannot kick yourself\n");
+    return -1;
+  }
+
+  char name[sizeof((*client_array)[0].name)];
+  snprintf(name, sizeof(name), "%s", (*client_array)[target_idx].name);
+
+  remove_client(pfds, client_array, fdcount, target_idx);
+  printf("%s was kicked\n", name);
+  return 0;
+}
+
+// if line is "cmd(arg)", copy arg into out and return 1, else return 0
+int parse_cmd(const char *line, const char *cmd, char *out, size_t out_size) {
+  size_t cmd_len = strlen(cmd);
+  if (strncmp(line, cmd, cmd_len) != 0 || line[cmd_len] != '(')
+    return 0;
+
+  const char *start = line + cmd_len + 1;
+  const char *end = strchr(start, ')');
+  if (end == NULL)
+    return 0;
+
+  size_t len = end - start;
+  if (len >= out_size)
+    return 0;
+
+  memcpy(out, start, len);
+  out[len] = '\0';
+  return 1;
+}
+
+// dispatch one command line; returns 1 if the line was a command.
+// *deleted is set when a client may have been removed so the caller can
+// re-find its own slot afterwards.
+int handle_command(struct pollfd **pfds, struct clientarr **client_array,
+                   int *fdcount, int caller_idx, const char *line,
+                   int *deleted) {
+  char target[256];
+
+  if (parse_cmd(line, "kick", target, sizeof(target))) {
+    kick(pfds, client_array, fdcount, caller_idx,
+         find_client(client_array, *fdcount, target));
+    *deleted = 1;
+    return 1;
+  }
+  if (parse_cmd(line, "ban", target, sizeof(target))) {
+    ban(pfds, client_array, fdcount, caller_idx,
+        find_client(client_array, *fdcount, target));
+    *deleted = 1;
+    return 1;
+  }
+  if (parse_cmd(line, "unban", target, sizeof(target))) {
+    unban(client_array, caller_idx, target);
+    return 1;
+  }
+  if (parse_cmd(line, "mute", target, sizeof(target))) {
+    mute(client_array, caller_idx, find_client(client_array, *fdcount, target));
+    return 1;
+  }
+  if (parse_cmd(line, "unmute", target, sizeof(target))) {
+    unmute(client_array, caller_idx, target);
+    return 1;
+  }
+  return 0;
 }
 
 // add a new fd
@@ -203,9 +300,8 @@ bool add_fd(int *fdcount, int *fdsize, int *newfd, struct pollfd **pfds,
 
     *fdsize = newsize; // double the size
   }
-  // insert at end
-  (*client_array)[*fdcount].named = false;
-  (*client_array)[*fdcount].name[0] = '\0';
+  // insert at end, fully zeroed so inlen/state/admin start clean
+  memset(&(*client_array)[*fdcount], 0, sizeof((*client_array)[*fdcount]));
   (*pfds)[*fdcount].fd = *newfd;
   (*pfds)[*fdcount].events = POLLIN;
   (*pfds)[*fdcount].revents = 0;
@@ -238,6 +334,7 @@ void handle_new_client(int sockfd, int *fdcount, struct pollfd **pfds,
                   get_client_address((struct sockaddr *)&client_addr), buff,
                   sizeof(buff))) {
       printf("Got connection from : %s\n", buff);
+      printf("%s joined\n", (*client_array)[*fdcount - 1].name);
     } else
       perror("inet_ntop");
   }
@@ -253,17 +350,19 @@ int sendall(int fd, const char *buf, int len) {
   }
   return 0;
 }
+
 void handle_client_data(int sockfd, int *fdcount, struct pollfd **pfds,
                         struct clientarr **client_array, int *i) {
-  int clientfd = (*pfds)[*i].fd;
-  struct clientarr *c = &(*client_array)[*i];
+  // keep our own slot index: removing another client can move it
+  int idx = *i;
+  int clientfd = (*pfds)[idx].fd;
+  struct clientarr *c = &(*client_array)[idx];
 
-  // intlen = valid bytes in inbuf
-  //  free bytes left in inbuf; the -1 keeps room for a '\0'
+  // c->inlen = valid bytes in inbuf
+  // space = free bytes left in inbuf; the -1 keeps room for a '\0'
   int space = sizeof(c->inbuf) - 1 - c->inlen;
   if (space <= 0) {
     printf("%s sent too much without newline\n", c->name);
-    // remove client from pfds and client_array
     del_from_pfds(pfds, client_array, i, fdcount);
     close(clientfd);
     return;
@@ -282,61 +381,85 @@ void handle_client_data(int sockfd, int *fdcount, struct pollfd **pfds,
     close(clientfd);
     return;
   }
+
   c->inlen += bytes; // inbuf now holds `inlen` valid bytes
 
+  char *nl;
   // process every complete line currently in the buffer
-  char *nl; // will point at the '\n' character
-  // memchr searches only the first inlen bytes (the valid ones) for '\n'
-  // loop continues as long as at least one complete line exists
   while ((nl = memchr(c->inbuf, '\n', c->inlen)) != NULL) {
     int linelen = nl - c->inbuf; // number of chars before the '\n'
-    c->inbuf[linelen] =
-        '\0'; // overwrite '\n' with '\0' so the line is a C string
-    if (linelen > 0 &&
-        c->inbuf[linelen - 1] ==
-            '\r') // if user is on windows or uses protocol like
-                  // http,telnet,the line is ended with \r\n instead of \n
-      c->inbuf[linelen - 1] =
-          '\0'; // strip '\r' if client sent "\r\n" (telnet, Windows)
+    c->inbuf[linelen] = '\0';    // make the line a C string
+    if (linelen > 0 && c->inbuf[linelen - 1] == '\r')
+      c->inbuf[linelen - 1] = '\0'; // strip '\r' from "\r\n"
 
     if (c->state == 0) { // state 0: this line is the client's name
-      // copy at most sizeof(name)-1 chars so we can't overflow name
       strncpy(c->name, c->inbuf, sizeof(c->name) - 1);
-      c->name[sizeof(c->name) - 1] =
-          '\0';        // strncpy may not terminate, so force it
-      c->named = true; // client can now receive broadcasts
-      c->state = 1;    // next line will be the admin line
+      c->name[sizeof(c->name) - 1] = '\0';
+
+      if (list_contains(banned, banned_count, c->name)) {
+        printf("%s tried to join but is banned\n", c->name);
+        del_from_pfds(pfds, client_array, i, fdcount);
+        close(clientfd);
+        return;
+      }
+
+      c->named = true;
+      c->state = 1;
     } else if (c->state ==
                1) { // state 1: this line is the admin password (or empty)
-      if (strcmp(c->inbuf, PASSWORD) == 0) // exact match with the password
-        c->admin = true;                   // grant admin
-      c->state = 2;                        // done with setup, now chatting
-    } else { // state 2: normal chat message, broadcast it
-      printf("%s Sent : %s\n", c->name, c->inbuf); // log on the server
-      char msg[600];                               // outgoing message buffer
-      // build "name: message\n" (snprintf won't overflow msg)
-      snprintf(msg, sizeof(msg), "%s: %s\n", c->name, c->inbuf);
-      int len = strlen(msg); // number of bytes to send
+      if (strcmp(c->inbuf, PASSWORD) == 0)
+        c->admin = true;
+      c->state = 2;
+    } else { // state 2: chat message or admin command
+      printf("%s Sent : %s\n", c->name, c->inbuf);
 
-      // send to everyone else
-      for (int j = 0; j < *fdcount; j++) {
-        if (!(*client_array)[j].named)
-          continue;
-        int dest = (*pfds)[j].fd;
-        if (dest == sockfd || dest == clientfd)
-          continue;
-        if (sendall(dest, msg, len) == -1)
-          perror("send");
+      if (list_contains(muted, muted_count, c->name)) {
+        const char *notice = "You are muted\n";
+        sendall(clientfd, notice, strlen(notice));
+      } else {
+        int deleted = 0;
+        int is_command = handle_command(pfds, client_array, fdcount, idx,
+                                        c->inbuf, &deleted);
+
+        if (deleted) {
+          // removing a client may have moved our own slot; re-find it
+          int found = -1;
+          for (int j = 0; j < *fdcount; j++) {
+            if ((*pfds)[j].fd == clientfd) {
+              found = j;
+              break;
+            }
+          }
+          if (found < 0)
+            return; // we were removed ourselves
+          idx = found;
+          c = &(*client_array)[found];
+        }
+
+        if (!is_command) {
+          char msg[600];
+          // build "name: message\n" (snprintf won't overflow msg)
+          int len = snprintf(msg, sizeof(msg), "%s: %s\n", c->name, c->inbuf);
+
+          // send to everyone else
+          for (int j = 0; j < *fdcount; j++) {
+            if (!(*client_array)[j].named)
+              continue;
+            int dest = (*pfds)[j].fd;
+            if (dest == sockfd || dest == clientfd)
+              continue;
+            if (sendall(dest, msg, len) == -1)
+              perror("send");
+          }
+        }
       }
     }
 
-    // remove the consumed line (text + '\n') from the front of the buffer
-    int consumed = linelen + 1; // +1 for the '\n'
-    // shift the remaining bytes (start of next line, if any) to the front
+    // drop the consumed line (text + '\n') and keep the rest
+    int consumed = linelen + 1;
     memmove(c->inbuf, c->inbuf + consumed, c->inlen - consumed);
-    c->inlen -= consumed; // buffer now holds fewer valid bytes
-  } // loop again: the buffer might hold another complete line
-  // if no '\n' is left, we just return and wait for the next poll event
+    c->inlen -= consumed;
+  }
 }
 
 void check_events(int sockfd, int *fdcount, int *fdsize, struct pollfd **pfds,
@@ -364,6 +487,7 @@ int main() {
 
   for (int i = 0; i < 10; i++) {
     banned[i] = NULL;
+    muted[i] = NULL;
   }
   struct addrinfo hints, *res, *p;
 
